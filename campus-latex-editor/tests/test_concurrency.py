@@ -162,6 +162,10 @@ class ApplyFlowConflictTests(unittest.TestCase):
 
             def fake_node_tool(ssh_cmd, args, timeout=180):
                 calls.append(list(args))
+                if args[0] == "lease-acquire":
+                    return {"ok": True, "status": "acquired", "lease": {"owner": "self"}}
+                if args[0] == "lease-release":
+                    return {"ok": True, "status": "released"}
                 if args[0] == "manifest":
                     return {
                         "ok": True,
@@ -180,7 +184,38 @@ class ApplyFlowConflictTests(unittest.TestCase):
             self.assertEqual(res["applied"], [])
             fake_stage.assert_not_called()
             fake_upload.assert_not_called()
-            self.assertTrue(all(c[0] == "manifest" for c in calls))
+            self.assertFalse(any(c[0] == "apply-plan" for c in calls))
+            self.assertEqual([c[0] for c in calls].count("lease-acquire"), 1)
+            self.assertEqual([c[0] for c in calls].count("lease-release"), 1)
+            self.assertEqual((sdir / "applied.json").read_text(), before_applied)
+
+    def test_agent_lease_busy_aborts_before_manifest_or_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sdir, repo, cfg, _ = self._setup_workspace(tmp, "agent edit\n", "base\n")
+            calls = []
+
+            def fake_node_tool(ssh_cmd, args, timeout=180):
+                calls.append(list(args))
+                if args[0] == "lease-acquire":
+                    return {
+                        "ok": True,
+                        "status": "busy",
+                        "holder": {"owner": "other-agent", "expires_at_ms": 123456},
+                    }
+                raise AssertionError("no other remote calls expected while lease is busy")
+
+            with mock.patch.object(mod, "node_tool", side_effect=fake_node_tool), mock.patch.object(
+                mod, "remote_stage_changes"
+            ) as fake_stage, mock.patch.object(mod, "upload_file") as fake_upload:
+                before_applied = (sdir / "applied.json").read_text()
+                res, _ = mod.apply_remote_changes("ssh", sdir, cfg, repo)
+            self.assertEqual(res["status"], "conflict")
+            self.assertEqual(res["conflicts"][0]["reason"], "agent_lease_busy")
+            self.assertEqual(res["conflicts"][0]["path"], "<agent-lease>")
+            self.assertEqual([c[0] for c in calls], ["lease-acquire"])
+            fake_stage.assert_not_called()
+            fake_upload.assert_not_called()
             self.assertEqual((sdir / "applied.json").read_text(), before_applied)
 
     def test_successful_apply_updates_only_touched_entry(self):
@@ -195,6 +230,10 @@ class ApplyFlowConflictTests(unittest.TestCase):
 
             def fake_node_tool(ssh_cmd, args, timeout=180):
                 node_calls.append(list(args))
+                if args[0] == "lease-acquire":
+                    return {"ok": True, "status": "acquired", "lease": {"owner": "self"}}
+                if args[0] == "lease-release":
+                    return {"ok": True, "status": "released"}
                 if args[0] == "manifest":
                     return {
                         "ok": True,
@@ -230,6 +269,10 @@ class ApplyFlowConflictTests(unittest.TestCase):
             self.assertEqual(saved["A.tex"]["remote_hash"], remote_doc("base\n")["hash"])
             self.assertEqual(saved["B.tex"]["remote_hash"], local_entry("agent B\n")["sha256"])
             self.assertIn("apply-plan", [c[0] for c in node_calls])
+            self.assertEqual([c[0] for c in node_calls].count("lease-acquire"), 1)
+            self.assertEqual([c[0] for c in node_calls].count("lease-release"), 1)
+            apply_call = next(c for c in node_calls if c[0] == "apply-plan")
+            self.assertIn("--owner", apply_call)
 
 
 if __name__ == "__main__":

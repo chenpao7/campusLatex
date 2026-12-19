@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -869,6 +870,15 @@ def print_conflicts(prefix: str, conflicts: list):
         print(f"  ... and {len(conflicts) - 50} more conflicts")
 
 
+def get_agent_id(sdir: Path, cfg: dict) -> str:
+    agent_id = cfg.get("agent_id")
+    if not agent_id:
+        agent_id = uuid.uuid4().hex
+        cfg["agent_id"] = agent_id
+        save_config(sdir, cfg)
+    return agent_id
+
+
 def apply_remote_changes(ssh_cmd: str, sdir: Path, cfg: dict, repo: Path):
     local_manifest = walk_local_manifest(repo)
     applied = load_json(sdir / "applied.json", {}) or {}
@@ -877,64 +887,108 @@ def apply_remote_changes(ssh_cmd: str, sdir: Path, cfg: dict, repo: Path):
             raise RuntimeError(
                 "applied.json uses the old manifest format; re-init this workspace before applying"
             )
-    remote_res = node_tool(ssh_cmd, ["manifest", "--project", cfg["project_id"]], timeout=180)
-    ops, conflicts = build_apply_plan(local_manifest, applied, remote_res["manifest"])
-    if conflicts:
+    owner = get_agent_id(sdir, cfg)
+    lease_res = node_tool(
+        ssh_cmd,
+        [
+            "lease-acquire",
+            "--project",
+            cfg["project_id"],
+            "--owner",
+            owner,
+            "--ttl",
+            "300",
+        ],
+        timeout=60,
+    )
+    if lease_res.get("status") != "acquired":
+        holder = lease_res.get("holder") or {}
         return {
             "status": "conflict",
-            "ops": ops,
-            "conflicts": conflicts,
-            "applied": [],
-        }, local_manifest
-    if not ops:
-        return {
-            "status": "noop",
             "ops": [],
-            "conflicts": [],
-            "applied": [],
-        }, local_manifest
-
-    # Only files touched by the Agent need to reach the remote workdir.
-    remote_stage_changes(ssh_cmd, cfg, sdir)
-    plan_local = sdir / "apply-plan.json"
-    save_json(plan_local, {"ops": ops})
-    remote_plan = f"/tmp/campus-latex-editor-plan-{os.getpid()}.json"
-    upload_file(ssh_cmd, plan_local, remote_plan)
-    try:
-        res = node_tool(
-            ssh_cmd,
-            [
-                "apply-plan",
-                "--project",
-                cfg["project_id"],
-                "--source",
-                cfg["remote_workdir"],
-                "--plan",
-                remote_plan,
+            "conflicts": [
+                {
+                    "path": "<agent-lease>",
+                    "reason": "agent_lease_busy",
+                    "current": {
+                        "owner": holder.get("owner"),
+                        "expires_at_ms": holder.get("expires_at_ms"),
+                    },
+                }
             ],
-            timeout=180,
-        )
-    finally:
-        run_remote(ssh_cmd, f"rm -f {shlex.quote(remote_plan)}")
-
-    if res.get("status") == "conflict":
-        return {
-            "status": "conflict",
-            "ops": ops,
-            "conflicts": res.get("conflicts", []),
             "applied": [],
         }, local_manifest
-    if res.get("status") != "applied":
-        raise RuntimeError("unexpected apply-plan result: " + json.dumps(res, ensure_ascii=False))
 
-    new_applied = update_applied_manifest(applied, local_manifest, res.get("applied", []))
-    save_json(sdir / "applied.json", new_applied)
-    return {
-        "status": "applied",
-        "ops": ops,
-        "conflicts": [],
-        "applied": res.get("applied", []),
-    }, local_manifest
+    try:
+        remote_res = node_tool(ssh_cmd, ["manifest", "--project", cfg["project_id"]], timeout=180)
+        ops, conflicts = build_apply_plan(local_manifest, applied, remote_res["manifest"])
+        if conflicts:
+            return {
+                "status": "conflict",
+                "ops": ops,
+                "conflicts": conflicts,
+                "applied": [],
+            }, local_manifest
+        if not ops:
+            return {
+                "status": "noop",
+                "ops": [],
+                "conflicts": [],
+                "applied": [],
+            }, local_manifest
+
+        # Only files touched by the Agent need to reach the remote workdir.
+        remote_stage_changes(ssh_cmd, cfg, sdir)
+        plan_local = sdir / "apply-plan.json"
+        save_json(plan_local, {"ops": ops})
+        remote_plan = f"/tmp/campus-latex-editor-plan-{os.getpid()}.json"
+        upload_file(ssh_cmd, plan_local, remote_plan)
+        try:
+            res = node_tool(
+                ssh_cmd,
+                [
+                    "apply-plan",
+                    "--project",
+                    cfg["project_id"],
+                    "--source",
+                    cfg["remote_workdir"],
+                    "--plan",
+                    remote_plan,
+                    "--owner",
+                    owner,
+                ],
+                timeout=180,
+            )
+        finally:
+            run_remote(ssh_cmd, f"rm -f {shlex.quote(remote_plan)}")
+
+        if res.get("status") == "conflict":
+            return {
+                "status": "conflict",
+                "ops": ops,
+                "conflicts": res.get("conflicts", []),
+                "applied": [],
+            }, local_manifest
+        if res.get("status") != "applied":
+            raise RuntimeError("unexpected apply-plan result: " + json.dumps(res, ensure_ascii=False))
+
+        new_applied = update_applied_manifest(applied, local_manifest, res.get("applied", []))
+        save_json(sdir / "applied.json", new_applied)
+        return {
+            "status": "applied",
+            "ops": ops,
+            "conflicts": [],
+            "applied": res.get("applied", []),
+        }, local_manifest
+    finally:
+        try:
+            node_tool(
+                ssh_cmd,
+                ["lease-release", "--project", cfg["project_id"], "--owner", owner],
+                timeout=60,
+            )
+        except Exception as exc:  # best effort; lease TTL will also expire it
+            eprint(f"[lease] warning: release failed: {exc}")
 
 
 def cmd_apply(args, ssh_cmd: str, script_dir: Path):

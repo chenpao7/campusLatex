@@ -5,6 +5,7 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import os from 'node:os'
 import crypto from 'node:crypto'
 
 import { Project } from 'file:///overleaf/services/web/app/src/models/Project.mjs'
@@ -365,16 +366,173 @@ async function prepareSourceForPlan(rel, srcRoot, op) {
   return { type: 'doc', hash, lines, absPath: abs }
 }
 
+const LEASE_DIR = '/workspace/cep-paper/agent-leases'
+
+function leaseFile(projectId) {
+  return path.join(LEASE_DIR, `${String(projectId).replace(/[^a-zA-Z0-9._-]/g, '_')}.lease.json`)
+}
+
+async function withLeaseMutex(projectId, fn) {
+  await fsp.mkdir(LEASE_DIR, { recursive: true, mode: 0o700 })
+  const mutex = path.join(
+    LEASE_DIR,
+    `.${String(projectId).replace(/[^a-zA-Z0-9._-]/g, '_')}.mutex`
+  )
+  const start = Date.now()
+  while (true) {
+    try {
+      await fsp.mkdir(mutex, { mode: 0o700 })
+      break
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+      if (Date.now() - start > 5000) {
+        // Recover stale mutex left by a crashed process.
+        try {
+          const st = await fsp.stat(mutex)
+          if (Date.now() - st.mtimeMs > 10000) {
+            await fsp.rm(mutex, { recursive: true, force: true })
+          }
+        } catch {}
+      }
+      if (Date.now() - start > 8000) throw new Error('agent lease mutex timeout')
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+  }
+  try {
+    return await fn()
+  } finally {
+    await fsp.rm(mutex, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+async function readLease(projectId) {
+  try {
+    const raw = await fsp.readFile(leaseFile(projectId), 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null
+    return null
+  }
+}
+
+async function writeLease(projectId, lease) {
+  const file = leaseFile(projectId)
+  const tmp = `${file}.${process.pid}.tmp`
+  await fsp.writeFile(tmp, JSON.stringify(lease, null, 2) + '\n', { mode: 0o600 })
+  await fsp.rename(tmp, file)
+}
+
+async function leaseAcquire(projectId, owner, ttlSeconds) {
+  if (!projectId) throw new Error('--project is required')
+  if (!owner) throw new Error('--owner is required')
+  const ttl = Math.max(5, Number(ttlSeconds) || 300)
+  return withLeaseMutex(projectId, async () => {
+    const now = Date.now()
+    const current = await readLease(projectId)
+    if (current && Number(current.expires_at_ms) > now && current.owner !== owner) {
+      return { ok: true, status: 'busy', holder: current }
+    }
+    const lease = {
+      project_id: projectId,
+      owner,
+      acquired_at_ms:
+        current && current.owner === owner ? Number(current.acquired_at_ms) || now : now,
+      renewed_at_ms: now,
+      expires_at_ms: now + ttl * 1000,
+      ttl_seconds: ttl,
+      hostname: os.hostname(),
+      pid: process.pid,
+    }
+    await writeLease(projectId, lease)
+    return { ok: true, status: 'acquired', lease }
+  })
+}
+
+async function leaseRenew(projectId, owner, ttlSeconds) {
+  if (!projectId) throw new Error('--project is required')
+  if (!owner) throw new Error('--owner is required')
+  const ttl = Math.max(5, Number(ttlSeconds) || 300)
+  return withLeaseMutex(projectId, async () => {
+    const now = Date.now()
+    const current = await readLease(projectId)
+    if (!current) return { ok: true, status: 'missing' }
+    if (current.owner !== owner) return { ok: true, status: 'busy', holder: current }
+    if (Number(current.expires_at_ms) <= now) return { ok: true, status: 'expired', holder: current }
+    current.renewed_at_ms = now
+    current.expires_at_ms = now + ttl * 1000
+    current.ttl_seconds = ttl
+    await writeLease(projectId, current)
+    return { ok: true, status: 'renewed', lease: current }
+  })
+}
+
+async function leaseRelease(projectId, owner) {
+  if (!projectId) throw new Error('--project is required')
+  if (!owner) throw new Error('--owner is required')
+  return withLeaseMutex(projectId, async () => {
+    const current = await readLease(projectId)
+    if (!current) return { ok: true, status: 'released', released: false }
+    if (current.owner !== owner) return { ok: true, status: 'not_owner', holder: current, released: false }
+    await fsp.rm(leaseFile(projectId), { force: true })
+    return { ok: true, status: 'released', released: true }
+  })
+}
+
+async function leaseStatus(projectId) {
+  if (!projectId) throw new Error('--project is required')
+  const current = await readLease(projectId)
+  const now = Date.now()
+  return {
+    ok: true,
+    active: !!(current && Number(current.expires_at_ms) > now),
+    lease: current,
+  }
+}
+
+async function checkLeaseHeld(projectId, owner) {
+  const current = await readLease(projectId)
+  const now = Date.now()
+  if (!current) return { held: false, reason: 'lease_missing', holder: null }
+  if (current.owner !== owner) {
+    return { held: false, reason: 'lease_busy', holder: current }
+  }
+  if (Number(current.expires_at_ms) <= now) {
+    return { held: false, reason: 'lease_expired', holder: current }
+  }
+  return { held: true, lease: current }
+}
+
 async function cmdApplyPlan(projectId, opts) {
   if (!projectId) throw new Error('--project is required')
   if (!opts.plan) throw new Error('--plan is required')
   if (!opts.source) throw new Error('--source is required')
+  if (!opts.owner) throw new Error('--owner is required for apply-plan')
   const srcRoot = path.resolve(opts.source)
   const plan = JSON.parse(await fsp.readFile(opts.plan, 'utf8'))
   const ops = Array.isArray(plan.ops) ? plan.ops : []
   const project = await ProjectGetter.promises.getProject(projectId)
   if (!project) throw new Error('project not found: ' + projectId)
   const userId = String(project.owner_ref)
+
+  // Single-Agent project lease: two Agents may never write concurrently.
+  const leaseCheck = await checkLeaseHeld(projectId, opts.owner)
+  if (!leaseCheck.held) {
+    return {
+      ok: true,
+      status: 'conflict',
+      conflicts: [
+        {
+          path: '<agent-lease>',
+          reason: leaseCheck.reason,
+          current: leaseCheck.holder
+            ? { owner: leaseCheck.holder.owner, expires_at_ms: leaseCheck.holder.expires_at_ms }
+            : null,
+        },
+      ],
+      applied: [],
+    }
+  }
 
   // Authoritative preflight against fresh project content; abort before any write.
   const state = await currentProjectState(projectId, true)
@@ -492,6 +650,14 @@ async function main() {
     emit(await cmdManifest(opts.project))
   } else if (cmd === 'apply-plan') {
     emit(await cmdApplyPlan(opts.project, opts))
+  } else if (cmd === 'lease-acquire') {
+    emit(await leaseAcquire(opts.project, opts.owner, opts.ttl))
+  } else if (cmd === 'lease-renew') {
+    emit(await leaseRenew(opts.project, opts.owner, opts.ttl))
+  } else if (cmd === 'lease-release') {
+    emit(await leaseRelease(opts.project, opts.owner))
+  } else if (cmd === 'lease-status') {
+    emit(await leaseStatus(opts.project))
   } else if (cmd === 'sync') {
     emit(await cmdSync(opts.project, opts))
   } else {

@@ -58,8 +58,10 @@ If using a wrapper command, it must accept the remote command as a single traili
 - Overfull/underfull boxes and typography: edit `.tex`/macros, keep changes in Git, recompile.
 - Language polish/content rewrite: edit local Git files, commit checkpoint, compile (`stage` not needed before local edit; `stage` uploads), then `apply` verified. Use `commit` milestones; respect the user's autosave interval.
 
-## Concurrency safety (two-person editing)
+## Concurrency safety (two-person editing + Agent lease)
 
+- **Agent vs Agent**: `apply`/`rollback` acquire a project-level server-side lease (`/workspace/cep-paper/agent-leases/<project>.lease.json`, TTL 300s, heartbeat/renewal API, released in `finally`). `apply-plan` re-validates lease ownership/expiry immediately before writing. A second Agent gets an `agent_lease_busy` conflict and aborts before manifest fetch/staging/writing; stale leases expire automatically after TTL. A per-workspace UUID `agent_id` is persisted in `config.json`.
+- **Human vs Agent**: humans keep editing freely in the browser (no global lock). Every Agent write is still protected by per-file optimistic concurrency described below; a human edit on the same file aborts the Agent before any write, while edits on other files are untouched.
 - The Agent tracks an `applied.json` manifest containing, per path, the last-applied local content hash and the remote canonical hash (`doc` = sha256 of joined lines, `file` = git blob sha1). `apply` and `rollback` only operate on paths whose local content differs from this last applied state (Agent-owned changes).
 - Before every write, `apply`/`rollback` requests a fresh live manifest (`overleaf_tool.mjs manifest`, which flushes pending doc updates) and checks each touched path:
   - update/delete: live type and hash must equal the Agent's expected baseline; otherwise `remote_changed` / `remote_missing` conflict;
@@ -83,7 +85,7 @@ Run the concurrency regression tests locally (Python stdlib only):
 python3 -m unittest discover -s campus-latex-editor/tests -v
 ```
 
-They cover: Agent edit vs teacher edit on another file; same-file conflict abort; teacher-added files preserved during apply and rollback; Agent delete blocked by teacher modification; add-name collision; unchanged Agent file with live edit untouched; conflict abort before stage/upload/apply-plan; and applied manifest updating only Agent-touched entries.
+They cover: Agent edit vs teacher edit on another file; same-file conflict abort; teacher-added files preserved during apply and rollback; Agent delete blocked by teacher modification; add-name collision; unchanged Agent file with live edit untouched; conflict abort before stage/upload/apply-plan; Agent lease busy abort before manifest/stage; and applied manifest updating only Agent-touched entries.
 
 ## Dynamic port / container rotation
 

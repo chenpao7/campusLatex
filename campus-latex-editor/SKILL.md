@@ -127,12 +127,13 @@ python3 scripts/campus_latex_editor.py --project <PROJECT_ID> apply -m "fix: ...
 `apply` (conflict-safe, Agent-owned files only):
 
 1. commits any dirty local worktree changes as a checkpoint;
-2. fetches a fresh manifest of the **live** Overleaf project (flushing pending doc updates) and computes only files touched by this Agent (local content differs from the last applied baseline). Untouched local files are never uploaded, even if collaborators changed them online;
+2. acquires a server-side project-level Agent lease (`/workspace/cep-paper/agent-leases`, 300s TTL, released in `finally`); if another Agent holds an active lease the operation aborts before planning/staging/writing;
+3. fetches a fresh manifest of the **live** Overleaf project (flushing pending doc updates) and computes only files touched by this Agent (local content differs from the last applied baseline). Untouched local files are never uploaded, even if collaborators changed them online;
 3. validates every planned update/add/delete with optimistic concurrency:
    - update/delete requires live content and type to equal the Agent's last-applied version;
    - add requires the path to be absent on the live project;
    - any conflict aborts the **entire** apply **before any write** (exit code 2), printing conflicting paths; nothing is silently merged or overwritten;
-4. if preflight passes, re-validates the same plan on the server right before writing and updates the project only through Overleaf's `EditorController` path API (`upsertDocWithPath` / `upsertFileWithPath` / `deleteEntityWithPath`) — never edits MongoDB or compile cache directly;
+4. if preflight passes, re-validates the same plan and Agent lease on the server right before writing and updates the project only through Overleaf's `EditorController` path API (`upsertDocWithPath` / `upsertFileWithPath` / `deleteEntityWithPath`) — never edits MongoDB or compile cache directly;
 5. only deletes files the Agent itself previously wrote and that still match the Agent's last-applied hash; collaborator-added files are always preserved by default;
 6. re-exports the live project and compiles it; reports `[verify-project] OK` with PDF size/pages or rollback guidance on failure.
 
