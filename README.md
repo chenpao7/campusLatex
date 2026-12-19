@@ -12,7 +12,9 @@ Campus LaTeX 是面向小型、互信论文团队的自托管安装包。它在�
 - 首次修改前调用 Overleaf 官方导出脚本生成项目基线快照（复用原 `backup` 机制，单项目 ZIP + 本地 `dpkg` 包清单）；
 - 在本地 Git 工作区编辑；启动时询问并配置自动提交间隔（默认 10 分钟，`0` 为仅手动），也支持每个里程碑手动 `commit`；
 - 修改经 `stage` → 远程隔离 `compile` 验证 → `apply` 增量同步回 Overleaf 项目 → 重新导出线上项目复编确认；
-- `rollback --to <commit|baseline>` 一键恢复源码并重新验证，远端原始备份 ZIP 保留为独立兜底。
+- `rollback --to <commit|baseline>` 一键恢复源码并重新验证，远端原始备份 ZIP 保留为独立兜底；
+- 支持容器更换与 SSH 端口动态变化：每次使用操作者提供的最新端口连接，本地 Git 工作区按项目 ID 保存，端口变化不丢失历史；
+- 教师账号仅可访问服务器 `/workspace/tex/` 工作目录，其他 `/workspace` 目录仅 root/服务账号可访问。
 
 把 `campus-latex-editor-skill.zip` 发给对方，解压后让 Agent 读取 `campus-latex-editor/SKILL.md`；详细说明见 `campus-latex-editor/references/workflow.md`。连接命令通过 `--ssh` 或 `CAMPUS_LATEX_EDITOR_SSH` 提供，不把密码、私钥或激活链接写入仓库。
 

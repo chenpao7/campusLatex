@@ -64,9 +64,30 @@ If using a wrapper command, it must accept the remote command as a single traili
 - System package installs are not automatically undone by project rollback; report the exact package command and reverse command (e.g. `apt-get remove texlive-publishers`). The baseline `dpkg-packages.txt.gz` is available for audit.
 - The server-side backup ZIP under `/workspace/cep-paper/backups/...` is immutable after creation and can be restored manually if needed.
 
+## Dynamic port / container rotation
+
+The operator may replace the container; the SSH port (and possibly host) can change. The operator sends the latest port separately after each change.
+
+- Always use the latest port from the operator for the current session. Never hardcode/remember an old real port, never guess or scan ports, and never write real server IP/port/passwords into the repo, logs, or chat history beyond what is necessary to connect.
+- If the container changes, close/recreate the local ControlMaster socket and retry with the new port:
+
+  ```bash
+  ssh -S /tmp/campus-latex-editor.ctl -O exit USER@HOST 2>/dev/null || true
+  ssh -f -M -S /tmp/campus-latex-editor.ctl -o ControlPersist=3600 \
+    -o ExitOnForwardFailure=yes -p LATEST_PORT USER@HOST -N
+  ```
+
+- The local workspace directory is keyed by Overleaf project id (`~/.campus-latex-editor/projects/<PROJECT_ID>`; legacy `servers/*/projects/<PROJECT_ID>` workspaces are auto-detected), so port changes preserve Git history/snapshots. Pass the new SSH command via `--ssh` or `CAMPUS_LATEX_EDITOR_SSH` and continue with the same `--project`; do not re-run `init` unless the project itself is new.
+- On connection errors (refused/timeout/host-key warning), stop and request the latest port/connection details from the operator.
+
+## Teacher-accessible workspace
+
+For teacher OS accounts, only `/workspace/tex/` is shared/read-write (contains the editable LaTeX source tree, e.g. `paper/`). All other `/workspace` entries and `/workspace/cep-paper` are root/service-only and inaccessible by design; teacher agents must not attempt sudo, privilege escalation, or reading other workspace directories. Port forwarding to the Overleaf web UI remains available on the same teacher SSH account.
+
 ## Safety checklist
 
 - [ ] User confirmed target project and write permission.
+- [ ] User provided the latest SSH port/connection information for the current container.
 - [ ] User chose autosave interval; set via `init`/`set-interval`.
 - [ ] `init` baseline zip checksum verified; Git baseline commit exists.
 - [ ] Edits happen in local Git worktree; commits are meaningful/periodic.

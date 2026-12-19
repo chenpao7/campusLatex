@@ -234,8 +234,14 @@ def editor_home(cli_home: str | None) -> Path:
 
 
 def state_dir(home: Path, ssh_cmd: str, project_id: str) -> Path:
-    h = hashlib.sha256(ssh_cmd.encode()).hexdigest()[:12]
-    return home / "servers" / h / "projects" / project_id
+    # Keep workspace history independent of the current SSH port / container endpoint.
+    # A container switch can change the forwarded port (and possibly host); the
+    # Overleaf project id remains the stable key across reconnects.
+    legacy = sorted(home.glob("servers/*/projects/" + project_id))
+    for cand in legacy:
+        if (cand / "config.json").is_file():
+            return cand
+    return home / "projects" / project_id
 
 
 def load_config(sdir: Path) -> dict:

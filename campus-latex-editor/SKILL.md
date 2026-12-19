@@ -26,11 +26,30 @@ Server-side helper: `scripts/overleaf_tool.mjs` (automatically uploaded to the s
 Set one of:
 
 ```bash
-export CAMPUS_LATEX_EDITOR_SSH='ssh -S /tmp/campus-latex-editor.ctl -p PORT USER@HOST'
-# or pass --ssh 'ssh -p PORT USER@HOST' to every command
+export CAMPUS_LATEX_EDITOR_SSH='ssh -S /tmp/campus-latex-editor.ctl -p LATEST_PORT USER@HOST'
+# or pass --ssh 'ssh -p LATEST_PORT USER@HOST' to every command
 ```
 
 Do not store SSH passwords in the repository. If password auth is unavoidable, use an operator-provided ControlMaster or wrapper.
+
+## Dynamic SSH port / container changes (important)
+
+The Campus LaTeX container may be replaced by the operator; when that happens the SSH port (and possibly host) changes. **The operator will send the latest port separately each time.** Therefore:
+
+- Always ask/use the latest port provided by the operator at the start of each session. Never hardcode, cache long-term, guess, or port-scan an old port; never commit any real IP/port/password to the repo or logs.
+- Re-create the local ControlMaster with the latest port when it changes, e.g.:
+
+  ```bash
+  ssh -f -M -S /tmp/campus-latex-editor.ctl -o ControlPersist=3600 \
+    -o ExitOnForwardFailure=yes -p LATEST_PORT USER@HOST -N
+  ```
+
+- Local Git history/workspace is keyed by the Overleaf **project id**, not the SSH port, so changing the port does **not** lose snapshots/commits or require re-running `init`. Just pass the new `--ssh 'ssh -p NEW_PORT USER@HOST'` (or update `CAMPUS_LATEX_EDITOR_SSH`); existing local state is reused.
+- If connection fails (refused/timeout/host-key change), stop and ask the operator for the latest container port/connection details; do not try alternate ports or change server settings.
+
+## Teacher-accessible server workspace
+
+When the operator provides a teacher OS account, the only project/shared directory it may read or write is `/workspace/tex/` (for example `/workspace/tex/paper` with the LaTeX source). Other directories under `/workspace` (and `/workspace/cep-paper`, the live Overleaf data) are root/service-only and must not be accessed by the teacher agent. Teacher-side agents should edit only under `/workspace/tex/` via the teacher SSH account; do not use sudo/root or look for credentials.
 
 ## Workflow
 
