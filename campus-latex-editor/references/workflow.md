@@ -58,11 +58,32 @@ If using a wrapper command, it must accept the remote command as a single traili
 - Overfull/underfull boxes and typography: edit `.tex`/macros, keep changes in Git, recompile.
 - Language polish/content rewrite: edit local Git files, commit checkpoint, compile (`stage` not needed before local edit; `stage` uploads), then `apply` verified. Use `commit` milestones; respect the user's autosave interval.
 
+## Concurrency safety (two-person editing)
+
+- The Agent tracks an `applied.json` manifest containing, per path, the last-applied local content hash and the remote canonical hash (`doc` = sha256 of joined lines, `file` = git blob sha1). `apply` and `rollback` only operate on paths whose local content differs from this last applied state (Agent-owned changes).
+- Before every write, `apply`/`rollback` requests a fresh live manifest (`overleaf_tool.mjs manifest`, which flushes pending doc updates) and checks each touched path:
+  - update/delete: live type and hash must equal the Agent's expected baseline; otherwise `remote_changed` / `remote_missing` conflict;
+  - add: live path must not exist; otherwise `remote_exists` conflict.
+- Any conflict aborts the whole operation **before any live write** (CLI exit code 2). Collaborator-added paths are never included in deletes; `--prune` is ignored/deprecated.
+- The server-side `apply-plan` command re-validates the complete plan against a fresh project state before performing writes (defense in depth against browser edits between planning and write) and verifies source content matches the plan hashes.
+- Files untouched by the Agent are never uploaded to the live project even if the local snapshot is stale relative to the collaborator's browser edits. Compilation success is not used as a proxy for conflict safety; only these hash/type checks gate writes.
+- If a conflict occurs, stop and report the conflict paths; coordinate with the collaborator or start a fresh baseline workspace before retrying.
+
 ## Rollback semantics
 
-- `rollback --to baseline` restores the exact pre-agent source state (Git reset + remote workdir restore + `sync --prune` + fresh project compile verification).
+- `rollback --to baseline` restores only Agent-owned changed paths using the same conflict-safe plan (Git reset + remote workdir update of touched files + `apply-plan` + fresh compile verification). Collaborator-added files and later collaborator edits are preserved; a conflict aborts and restores the local HEAD without live writes.
 - System package installs are not automatically undone by project rollback; report the exact package command and reverse command (e.g. `apt-get remove texlive-publishers`). The baseline `dpkg-packages.txt.gz` is available for audit.
 - The server-side backup ZIP under `/workspace/cep-paper/backups/...` is immutable after creation and can be restored manually if needed.
+
+## Tests
+
+Run the concurrency regression tests locally (Python stdlib only):
+
+```bash
+python3 -m unittest discover -s campus-latex-editor/tests -v
+```
+
+They cover: Agent edit vs teacher edit on another file; same-file conflict abort; teacher-added files preserved during apply and rollback; Agent delete blocked by teacher modification; add-name collision; unchanged Agent file with live edit untouched; conflict abort before stage/upload/apply-plan; and applied manifest updating only Agent-touched entries.
 
 ## Dynamic port / container rotation
 

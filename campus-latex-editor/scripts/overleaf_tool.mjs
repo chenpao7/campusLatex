@@ -13,6 +13,7 @@ import ProjectGetter from 'file:///overleaf/services/web/app/src/Features/Projec
 import ProjectEntityHandler from 'file:///overleaf/services/web/app/src/Features/Project/ProjectEntityHandler.mjs'
 import EditorController from 'file:///overleaf/services/web/app/src/Features/Editor/EditorController.mjs'
 import FileTypeManager from 'file:///overleaf/services/web/app/src/Features/Uploads/FileTypeManager.mjs'
+import DocumentUpdaterHandler from 'file:///overleaf/services/web/app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs'
 
 const MARKER = '__CAMPUS_LATEX_RESULT__'
 
@@ -43,6 +44,44 @@ function parseArgs(argv) {
 
 function relPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\/+/, '')
+}
+
+function sha256Text(s) {
+  return crypto.createHash('sha256').update(s, 'utf8').digest('hex')
+}
+
+function gitBlobHash(buf) {
+  return crypto
+    .createHash('sha1')
+    .update(Buffer.from(`blob ${buf.length}\0`))
+    .update(buf)
+    .digest('hex')
+}
+
+async function currentProjectState(projectId, flush = true) {
+  if (flush) {
+    await DocumentUpdaterHandler.promises.flushProjectToMongo(projectId)
+  }
+  const docsRaw = await ProjectEntityHandler.promises.getAllDocs(projectId)
+  const filesRaw = await ProjectEntityHandler.promises.getAllFiles(projectId)
+  const state = new Map()
+  for (const [p, d] of Object.entries(docsRaw || {})) {
+    state.set(relPath(p), {
+      type: 'doc',
+      hash: sha256Text((d.lines || []).join('\n')),
+      lines: d.lines || [],
+      id: String(d._id),
+    })
+  }
+  for (const [p, f] of Object.entries(filesRaw || {})) {
+    state.set(relPath(p), {
+      type: 'file',
+      hash: String(f.hash || ''),
+      file: f,
+      id: String(f._id),
+    })
+  }
+  return state
 }
 
 function shouldIgnore(name) {
@@ -109,6 +148,7 @@ async function cmdInfo(projectId) {
     path: relPath(p),
     type: 'doc',
     id: String(d._id),
+    hash: sha256Text((Array.isArray(d.lines) ? d.lines : []).join('\n')),
     lines: Array.isArray(d.lines) ? d.lines.length : null,
   }))
   let rootDoc = null
@@ -290,12 +330,168 @@ async function cmdSync(projectId, opts) {
   return result
 }
 
+async function cmdManifest(projectId) {
+  if (!projectId) throw new Error('--project is required')
+  const state = await currentProjectState(projectId, true)
+  const manifest = [...state.entries()]
+    .map(([p, v]) => ({ path: p, type: v.type, hash: v.hash }))
+    .sort((a, b) => a.path.localeCompare(b.path))
+  return { ok: true, manifest }
+}
+
+async function prepareSourceForPlan(rel, srcRoot, op) {
+  const abs = path.join(srcRoot, rel)
+  const st = await fsp.stat(abs)
+  if (!st.isFile()) throw new Error('not a regular file')
+  const base = path.basename(rel)
+  let typeInfo
+  try {
+    typeInfo = await FileTypeManager.promises.getType(base, abs, null)
+  } catch {
+    typeInfo = { binary: false, encoding: 'utf8' }
+  }
+  if (typeInfo.binary) {
+    const buf = await fsp.readFile(abs)
+    const hash = gitBlobHash(buf)
+    if (op.new_git && op.new_git !== hash) throw new Error('source_changed_since_plan')
+    if (!op.new_git && op.new_sha256) throw new Error('source_type_changed')
+    return { type: 'file', hash, absPath: abs }
+  }
+  const content = await fsp.readFile(abs, typeInfo.encoding || 'utf8')
+  const lines = content.split(/\r\n|\n|\r/)
+  const hash = sha256Text(lines.join('\n'))
+  if (op.new_sha256 && op.new_sha256 !== hash) throw new Error('source_changed_since_plan')
+  if (!op.new_sha256 && op.new_git) throw new Error('source_type_changed')
+  return { type: 'doc', hash, lines, absPath: abs }
+}
+
+async function cmdApplyPlan(projectId, opts) {
+  if (!projectId) throw new Error('--project is required')
+  if (!opts.plan) throw new Error('--plan is required')
+  if (!opts.source) throw new Error('--source is required')
+  const srcRoot = path.resolve(opts.source)
+  const plan = JSON.parse(await fsp.readFile(opts.plan, 'utf8'))
+  const ops = Array.isArray(plan.ops) ? plan.ops : []
+  const project = await ProjectGetter.promises.getProject(projectId)
+  if (!project) throw new Error('project not found: ' + projectId)
+  const userId = String(project.owner_ref)
+
+  // Authoritative preflight against fresh project content; abort before any write.
+  const state = await currentProjectState(projectId, true)
+  const conflicts = []
+  const prepared = []
+  for (const op of ops) {
+    const rel = relPath(op.path)
+    if (!rel || rel.split('/').some(seg => seg === '' || seg === '.' || seg === '..')) {
+      conflicts.push({ path: rel, reason: 'invalid_path' })
+      continue
+    }
+    const current = state.get(rel) || null
+    const action = op.action
+    if (action === 'add') {
+      if (current) {
+        conflicts.push({
+          path: rel,
+          reason: 'remote_exists',
+          current: { type: current.type, hash: current.hash },
+        })
+        continue
+      }
+      try {
+        const prep = await prepareSourceForPlan(rel, srcRoot, op)
+        prepared.push({ op: { ...op, path: rel, action }, prep, current })
+      } catch (err) {
+        conflicts.push({ path: rel, reason: String(err?.message || err) })
+      }
+    } else if (action === 'update' || action === 'delete') {
+      const exp = op.expected || {}
+      if (!current) {
+        conflicts.push({
+          path: rel,
+          reason: 'remote_missing',
+          expected: { type: exp.type, hash: exp.hash },
+        })
+        continue
+      }
+      if (current.type !== exp.type || current.hash !== exp.hash) {
+        conflicts.push({
+          path: rel,
+          reason: 'remote_changed',
+          expected: { type: exp.type, hash: exp.hash },
+          current: { type: current.type, hash: current.hash },
+        })
+        continue
+      }
+      if (action === 'delete') {
+        prepared.push({ op: { ...op, path: rel, action }, current })
+      } else {
+        try {
+          const prep = await prepareSourceForPlan(rel, srcRoot, op)
+          prepared.push({ op: { ...op, path: rel, action }, prep, current })
+        } catch (err) {
+          conflicts.push({ path: rel, reason: String(err?.message || err) })
+        }
+      }
+    } else {
+      conflicts.push({ path: rel, reason: 'unknown_action', action })
+    }
+  }
+  if (conflicts.length > 0) {
+    return { ok: true, status: 'conflict', conflicts, applied: [] }
+  }
+
+  // Perform writes only after every operation passed preflight.
+  const applied = []
+  const ordered = [...prepared].sort((a, b) => {
+    if (a.op.action === 'delete' && b.op.action !== 'delete') return -1
+    if (a.op.action !== 'delete' && b.op.action === 'delete') return 1
+    return a.op.path.localeCompare(b.op.path)
+  })
+  for (const item of ordered) {
+    const { op, prep } = item
+    const rel = op.path
+    if (op.action === 'delete') {
+      await EditorController.promises.deleteEntityWithPath(
+        projectId,
+        '/' + rel,
+        'campus-latex-editor',
+        userId
+      )
+      applied.push({ path: rel, action: 'delete' })
+    } else if (prep.type === 'file') {
+      await EditorController.promises.upsertFileWithPath(
+        projectId,
+        '/' + rel,
+        prep.absPath,
+        null,
+        'campus-latex-editor',
+        userId
+      )
+      applied.push({ path: rel, action: op.action, type: 'file', hash: prep.hash })
+    } else {
+      await EditorController.promises.upsertDocWithPath(
+        projectId,
+        '/' + rel,
+        prep.lines,
+        'campus-latex-editor',
+        userId
+      )
+      applied.push({ path: rel, action: op.action, type: 'doc', hash: prep.hash })
+    }
+  }
+  return { ok: true, status: 'applied', conflicts: [], applied }
+}
+
 async function main() {
   const { cmd, opts } = parseArgs(process.argv.slice(2))
   if (cmd === 'list') {
     emit(await cmdList())
   } else if (cmd === 'info') {
     emit(await cmdInfo(opts.project))
+  } else if (cmd === 'manifest') {
+    emit(await cmdManifest(opts.project))
+  } else if (cmd === 'apply-plan') {
+    emit(await cmdApplyPlan(opts.project, opts))
   } else if (cmd === 'sync') {
     emit(await cmdSync(opts.project, opts))
   } else {
