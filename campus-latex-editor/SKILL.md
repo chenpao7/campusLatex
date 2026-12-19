@@ -124,14 +124,20 @@ Only after the staged tree compiles cleanly:
 python3 scripts/campus_latex_editor.py --project <PROJECT_ID> apply -m "fix: ..."
 ```
 
-`apply`:
+`apply` (conflict-safe, Agent-owned files only):
 
 1. commits any dirty local worktree changes as a checkpoint;
-2. syncs the remote workdir and updates the Overleaf project only through Overleaf's `EditorController` path API (`upsertDocWithPath` / `upsertFileWithPath` / `deleteEntityWithPath`) — never edits MongoDB or compile cache directly;
-3. deletes only paths that were previously applied by this workspace but are now removed (safe against unrelated concurrent additions);
-4. re-exports the live project and compiles it; reports `[verify-project] OK` with PDF size/pages or rolls back guidance on failure.
+2. acquires a server-side project-level Agent lease (`/workspace/cep-paper/agent-leases`, 300s TTL, released in `finally`); if another Agent holds an active lease the operation aborts before planning/staging/writing;
+3. fetches a fresh manifest of the **live** Overleaf project (flushing pending doc updates) and computes only files touched by this Agent (local content differs from the last applied baseline). Untouched local files are never uploaded, even if collaborators changed them online;
+3. validates every planned update/add/delete with optimistic concurrency:
+   - update/delete requires live content and type to equal the Agent's last-applied version;
+   - add requires the path to be absent on the live project;
+   - any conflict aborts the **entire** apply **before any write** (exit code 2), printing conflicting paths; nothing is silently merged or overwritten;
+4. if preflight passes, re-validates the same plan and Agent lease on the server right before writing and updates the project only through Overleaf's `EditorController` path API (`upsertDocWithPath` / `upsertFileWithPath` / `deleteEntityWithPath`) — never edits MongoDB or compile cache directly;
+5. only deletes files the Agent itself previously wrote and that still match the Agent's last-applied hash; collaborator-added files are always preserved by default;
+6. re-exports the live project and compiles it; reports `[verify-project] OK` with PDF size/pages or rollback guidance on failure.
 
-Use `--no-verify` only when the user explicitly asks; `--prune` only when intentionally mirroring exact tree.
+On conflict: stop, report the conflict list, do not retry blindly; coordinate with the collaborator, refresh/re-init a clean baseline (or have the teacher/operator resolve) before applying again. Use `--no-verify` only when the user explicitly asks. `--prune` is deprecated/ignored: collaborator files are never pruned.
 
 ### 7. History and rollback
 
@@ -141,7 +147,9 @@ python3 scripts/campus_latex_editor.py --project <PROJECT_ID> rollback --to base
 python3 scripts/campus_latex_editor.py --project <PROJECT_ID> rollback --to <commit>
 ```
 
-`rollback` resets the local Git worktree, restores the remote workdir, updates the live Overleaf project, and re-verifies by fresh export + compile. The original server-side backup zip in `/workspace/cep-paper/backups/...` remains as an independent fallback.
+`rollback` resets the local Git worktree, then uses the same conflict-safe Agent-owned-only plan: it restores only paths the Agent previously changed, requires live content to still match the Agent's last-applied version, aborts without writing (and restores local HEAD) on any conflict, and never deletes or prunes collaborator-added files. On success it re-verifies by fresh export + compile. The original server-side backup zip in `/workspace/cep-paper/backups/...` remains as an independent fallback.
+
+Concurrency regression tests: `python3 -m unittest discover -s campus-latex-editor/tests -v`.
 
 ## Rules
 

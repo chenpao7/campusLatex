@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -275,6 +276,18 @@ def git_commit_all(repo: Path, message: str) -> bool:
     return True
 
 
+def git_blob_sha1_bytes(data: bytes) -> str:
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def file_hash_entry(path: Path) -> dict:
+    data = Path(path).read_bytes()
+    return {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "git": git_blob_sha1_bytes(data),
+    }
+
+
 def walk_local_manifest(repo: Path) -> dict:
     manifest = {}
     for root, dirs, files in os.walk(repo):
@@ -286,8 +299,119 @@ def walk_local_manifest(repo: Path) -> dict:
             if p.is_symlink() or not p.is_file():
                 continue
             rel = p.relative_to(repo).as_posix()
-            manifest[rel] = sha256_file(p)
+            manifest[rel] = file_hash_entry(p)
     return dict(sorted(manifest.items()))
+
+
+def remote_manifest_map(remote_manifest: list) -> dict:
+    out = {}
+    for item in remote_manifest or []:
+        if not isinstance(item, dict) or "path" not in item:
+            continue
+        out[str(item["path"]).lstrip("/")] = {
+            "type": item.get("type"),
+            "hash": item.get("hash"),
+        }
+    return out
+
+
+def current_remote_entry(remote_map: dict, rel: str):
+    cur = remote_map.get(rel)
+    if not cur:
+        return None
+    return {"type": cur.get("type"), "hash": cur.get("hash")}
+
+
+def build_apply_plan(local_manifest: dict, applied_manifest: dict, remote_manifest: list):
+    """Compute conflict-safe, Agent-owned-only operations.
+
+    Only paths whose local content differs from the last Agent-applied state are
+    considered touched by the Agent. Every touched path is compared against a
+    fresh live-project manifest before any write is allowed. Files created by
+    collaborators are never scheduled for deletion.
+    """
+    remote_map = remote_manifest_map(remote_manifest)
+    ops = []
+    conflicts = []
+
+    for rel in sorted(local_manifest):
+        local = local_manifest[rel]
+        expected = applied_manifest.get(rel)
+        if expected is None:
+            cur = current_remote_entry(remote_map, rel)
+            if cur is not None:
+                conflicts.append({"path": rel, "reason": "remote_exists", "current": cur})
+            else:
+                ops.append(
+                    {
+                        "action": "add",
+                        "path": rel,
+                        "expected": None,
+                        "new_sha256": local["sha256"],
+                        "new_git": local["git"],
+                    }
+                )
+            continue
+        unchanged = (
+            local.get("sha256") == expected.get("sha256")
+            and local.get("git") == expected.get("git")
+        )
+        if unchanged:
+            continue
+        exp = {"type": expected.get("type"), "hash": expected.get("remote_hash")}
+        cur = current_remote_entry(remote_map, rel)
+        if cur is None:
+            conflicts.append({"path": rel, "reason": "remote_missing", "expected": exp})
+        elif cur["type"] != exp["type"] or cur["hash"] != exp["hash"]:
+            conflicts.append(
+                {"path": rel, "reason": "remote_changed", "expected": exp, "current": cur}
+            )
+        else:
+            ops.append(
+                {
+                    "action": "update",
+                    "path": rel,
+                    "expected": exp,
+                    "new_sha256": local["sha256"],
+                    "new_git": local["git"],
+                }
+            )
+
+    # Agent deletions: only paths previously owned/known to the Agent and only
+    # when the live file still matches the Agent's last-applied version.
+    for rel in sorted(applied_manifest):
+        if rel in local_manifest:
+            continue
+        expected = applied_manifest[rel]
+        exp = {"type": expected.get("type"), "hash": expected.get("remote_hash")}
+        cur = current_remote_entry(remote_map, rel)
+        if cur is None:
+            conflicts.append({"path": rel, "reason": "remote_missing", "expected": exp})
+        elif cur["type"] != exp["type"] or cur["hash"] != exp["hash"]:
+            conflicts.append(
+                {"path": rel, "reason": "remote_changed", "expected": exp, "current": cur}
+            )
+        else:
+            ops.append({"action": "delete", "path": rel, "expected": exp})
+
+    return ops, conflicts
+
+
+def update_applied_manifest(applied_manifest: dict, local_manifest: dict, applied_results: list) -> dict:
+    updated = dict(applied_manifest)
+    for item in applied_results:
+        rel = item["path"]
+        if item.get("action") == "delete":
+            updated.pop(rel, None)
+        else:
+            local = local_manifest[rel]
+            updated[rel] = {
+                "type": item["type"],
+                "remote_hash": item["hash"],
+                "sha256": local["sha256"],
+                "git": local["git"],
+            }
+    return updated
 
 
 def save_json(path: Path, obj):
@@ -554,8 +678,21 @@ def cmd_init(args, ssh_cmd: str, script_dir: Path):
     baseline_commit = git(repo, "rev-parse", "HEAD").stdout.strip()
 
     manifest = walk_local_manifest(repo)
+    remote_manifest = node_tool(ssh_cmd, ["manifest", "--project", project_id])["manifest"]
+    remote_by_path = {m["path"]: m for m in remote_manifest}
+    applied_manifest = {}
+    for rel, local in manifest.items():
+        rm = remote_by_path.get(rel)
+        if rm:
+            applied_manifest[rel] = {
+                "type": rm["type"],
+                "remote_hash": rm["hash"],
+                "sha256": local["sha256"],
+                "git": local["git"],
+            }
     save_json(sdir / "staged.json", manifest)
-    save_json(sdir / "applied.json", manifest)
+    save_json(sdir / "applied.json", applied_manifest)
+    save_json(sdir / "baseline.json", applied_manifest)
     save_json(snap_dir / "meta.json", meta)
 
     interval = args.save_interval_minutes if args.save_interval_minutes is not None else 10
@@ -720,21 +857,138 @@ def cmd_compile(args, ssh_cmd: str, script_dir: Path):
         sys.exit(1)
 
 
-def apply_remote_changes(args, ssh_cmd: str, sdir: Path, cfg: dict, repo: Path, prune: bool = False):
-    manifest = walk_local_manifest(repo)
+def print_conflicts(prefix: str, conflicts: list):
+    print(f"[{prefix}] CONFLICT: live project changed; no changes were written")
+    for c in conflicts[:50]:
+        detail = f"  {c.get('path')}: {c.get('reason')}"
+        if c.get("expected"):
+            detail += f" expected={c['expected']}"
+        if c.get("current"):
+            detail += f" current={c['current']}"
+        print(detail)
+    if len(conflicts) > 50:
+        print(f"  ... and {len(conflicts) - 50} more conflicts")
+
+
+def get_agent_id(sdir: Path, cfg: dict) -> str:
+    agent_id = cfg.get("agent_id")
+    if not agent_id:
+        agent_id = uuid.uuid4().hex
+        cfg["agent_id"] = agent_id
+        save_config(sdir, cfg)
+    return agent_id
+
+
+def apply_remote_changes(ssh_cmd: str, sdir: Path, cfg: dict, repo: Path):
+    local_manifest = walk_local_manifest(repo)
     applied = load_json(sdir / "applied.json", {}) or {}
-    delete_paths = sorted(p for p in applied if p not in manifest)
-    tmp_delete_local = sdir / "delete-paths.json"
-    save_json(tmp_delete_local, delete_paths)
-    remote_delete = f"/tmp/campus-latex-editor-delete-{os.getpid()}.json"
-    upload_bytes(ssh_cmd, json.dumps(delete_paths).encode(), remote_delete)
-    node_args = ["sync", "--project", cfg["project_id"], "--source", cfg["remote_workdir"], "--delete-file", remote_delete]
-    if prune:
-        node_args.append("--prune")
-    res = node_tool(ssh_cmd, node_args, timeout=180)
-    run_remote(ssh_cmd, f"rm -f {shlex.quote(remote_delete)}")
-    save_json(sdir / "applied.json", manifest)
-    return res, delete_paths
+    for rel, entry in applied.items():
+        if not isinstance(entry, dict) or "remote_hash" not in entry:
+            raise RuntimeError(
+                "applied.json uses the old manifest format; re-init this workspace before applying"
+            )
+    owner = get_agent_id(sdir, cfg)
+    lease_res = node_tool(
+        ssh_cmd,
+        [
+            "lease-acquire",
+            "--project",
+            cfg["project_id"],
+            "--owner",
+            owner,
+            "--ttl",
+            "300",
+        ],
+        timeout=60,
+    )
+    if lease_res.get("status") != "acquired":
+        holder = lease_res.get("holder") or {}
+        return {
+            "status": "conflict",
+            "ops": [],
+            "conflicts": [
+                {
+                    "path": "<agent-lease>",
+                    "reason": "agent_lease_busy",
+                    "current": {
+                        "owner": holder.get("owner"),
+                        "expires_at_ms": holder.get("expires_at_ms"),
+                    },
+                }
+            ],
+            "applied": [],
+        }, local_manifest
+
+    try:
+        remote_res = node_tool(ssh_cmd, ["manifest", "--project", cfg["project_id"]], timeout=180)
+        ops, conflicts = build_apply_plan(local_manifest, applied, remote_res["manifest"])
+        if conflicts:
+            return {
+                "status": "conflict",
+                "ops": ops,
+                "conflicts": conflicts,
+                "applied": [],
+            }, local_manifest
+        if not ops:
+            return {
+                "status": "noop",
+                "ops": [],
+                "conflicts": [],
+                "applied": [],
+            }, local_manifest
+
+        # Only files touched by the Agent need to reach the remote workdir.
+        remote_stage_changes(ssh_cmd, cfg, sdir)
+        plan_local = sdir / "apply-plan.json"
+        save_json(plan_local, {"ops": ops})
+        remote_plan = f"/tmp/campus-latex-editor-plan-{os.getpid()}.json"
+        upload_file(ssh_cmd, plan_local, remote_plan)
+        try:
+            res = node_tool(
+                ssh_cmd,
+                [
+                    "apply-plan",
+                    "--project",
+                    cfg["project_id"],
+                    "--source",
+                    cfg["remote_workdir"],
+                    "--plan",
+                    remote_plan,
+                    "--owner",
+                    owner,
+                ],
+                timeout=180,
+            )
+        finally:
+            run_remote(ssh_cmd, f"rm -f {shlex.quote(remote_plan)}")
+
+        if res.get("status") == "conflict":
+            return {
+                "status": "conflict",
+                "ops": ops,
+                "conflicts": res.get("conflicts", []),
+                "applied": [],
+            }, local_manifest
+        if res.get("status") != "applied":
+            raise RuntimeError("unexpected apply-plan result: " + json.dumps(res, ensure_ascii=False))
+
+        new_applied = update_applied_manifest(applied, local_manifest, res.get("applied", []))
+        save_json(sdir / "applied.json", new_applied)
+        return {
+            "status": "applied",
+            "ops": ops,
+            "conflicts": [],
+            "applied": res.get("applied", []),
+        }, local_manifest
+    finally:
+        try:
+            node_tool(
+                ssh_cmd,
+                ["lease-release", "--project", cfg["project_id"], "--owner", owner],
+                timeout=60,
+            )
+        except Exception as exc:  # best effort; lease TTL will also expire it
+            eprint(f"[lease] warning: release failed: {exc}")
 
 
 def cmd_apply(args, ssh_cmd: str, script_dir: Path):
@@ -747,22 +1001,29 @@ def cmd_apply(args, ssh_cmd: str, script_dir: Path):
         cfg["last_autosave_epoch"] = time.time()
         save_config(sdir, cfg)
         print("[apply] committed working changes before applying")
-    staged = remote_stage_changes(ssh_cmd, cfg, sdir)
-    print(f"[apply] remote workdir synced: +{len(staged['added'])} ~{len(staged['changed'])} -{len(staged['removed'])}")
-    res, deleted = apply_remote_changes(args, ssh_cmd, sdir, cfg, repo, prune=args.prune)
+    if getattr(args, "prune", False):
+        print("[apply] note: --prune is ignored; collaborator files are always preserved")
+    res, _ = apply_remote_changes(ssh_cmd, sdir, cfg, repo)
+    if res["status"] == "conflict":
+        print_conflicts("apply", res["conflicts"])
+        sys.exit(2)
+    if res["status"] == "noop":
+        print("[apply] no Agent-owned changes to apply; live project untouched")
+        return
+    applied_items = res.get("applied", [])
+    added = [i["path"] for i in applied_items if i.get("action") == "add"]
+    updated = [i["path"] for i in applied_items if i.get("action") == "update"]
+    deleted = [i["path"] for i in applied_items if i.get("action") == "delete"]
     print(
-        f"[apply] project updated: added={len(res.get('added', []))} "
-        f"updated={len(res.get('updated', []))} deleted={len(res.get('deleted', []))} "
-        f"unchanged={len(res.get('unchanged', []))}"
+        f"[apply] project updated: added={len(added)} "
+        f"updated={len(updated)} deleted={len(deleted)}"
     )
-    for p in res.get("added", [])[:20]:
+    for p in added[:20]:
         print("  added:", p)
-    for p in res.get("updated", [])[:20]:
+    for p in updated[:20]:
         print("  updated:", p)
-    for p in res.get("deleted", [])[:20]:
+    for p in deleted[:20]:
         print("  deleted:", p)
-    if res.get("deleteErrors"):
-        print("  deleteErrors:", json.dumps(res["deleteErrors"], ensure_ascii=False))
     if args.no_verify:
         print("[apply] skipped live project verification (--no-verify)")
         return
@@ -845,15 +1106,34 @@ def cmd_rollback(args, ssh_cmd: str, script_dir: Path):
     ensure_tool(ssh_cmd, script_dir)
     repo = sdir / "repo"
     target = args.to or "baseline"
+    old_head = git(repo, "rev-parse", "HEAD").stdout.strip()
     git(repo, "reset", "--hard", target)
     print(f"[rollback] local worktree reset to {target} ({git(repo, 'rev-parse', '--short', 'HEAD').stdout.strip()})")
-    staged = remote_stage_changes(ssh_cmd, cfg, sdir)
-    print(f"[rollback] remote workdir restored: +{len(staged['added'])} ~{len(staged['changed'])} -{len(staged['removed'])}")
-    res, deleted = apply_remote_changes(args, ssh_cmd, sdir, cfg, repo, prune=True)
+    if getattr(args, "prune", False):
+        print("[rollback] note: --prune is ignored; collaborator files are always preserved")
+    res, _ = apply_remote_changes(ssh_cmd, sdir, cfg, repo)
+    if res["status"] == "conflict":
+        git(repo, "reset", "--hard", old_head)
+        print_conflicts("rollback", res["conflicts"])
+        print("[rollback] aborted; local worktree restored to previous commit; live project untouched")
+        sys.exit(2)
+    if res["status"] == "noop":
+        print("[rollback] no Agent-owned changes to rollback; live project untouched")
+        return
+    applied_items = res.get("applied", [])
+    added = [i["path"] for i in applied_items if i.get("action") == "add"]
+    updated = [i["path"] for i in applied_items if i.get("action") == "update"]
+    deleted = [i["path"] for i in applied_items if i.get("action") == "delete"]
     print(
-        f"[rollback] project updated: added={len(res.get('added', []))} "
-        f"updated={len(res.get('updated', []))} deleted={len(res.get('deleted', []))}"
+        f"[rollback] project updated: added={len(added)} "
+        f"updated={len(updated)} deleted={len(deleted)}"
     )
+    for p in added[:20]:
+        print("  restored:", p)
+    for p in updated[:20]:
+        print("  restored:", p)
+    for p in deleted[:20]:
+        print("  removed:", p)
     if args.no_verify:
         print("[rollback] skipped live project verification (--no-verify)")
         return
